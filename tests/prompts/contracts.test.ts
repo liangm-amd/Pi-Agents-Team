@@ -44,7 +44,7 @@ test("default bundles avoid conflicting solo mandates and repeated team rules", 
 	assert.doesNotMatch(solo, /Orchestrator Contract|Available worker profiles|spawn them|delegate investigation|reuseWorkerId|Worker transport/);
 	assert.equal(solo.match(/delegate_task/g)?.length, 1);
 	for (const control of ["agent_status", "agent_result", "agent_message", "ping_agents", "wait_for_agents", "agent_cancel", "/team-enable on"]) assert.ok(solo.includes(control), control);
-	for (const requirement of ["pathScopeRoots", "AGENTS.md", "delegate_task.skills", "reuseWorkerId", "relayId", "agent_end", "agent_settled", "follow_up", "<final_answer>", "recursion prevention"]) assert.ok(team.includes(requirement), requirement);
+	for (const requirement of ["pathScopeRoots", "AGENTS.md", "delegate_task.skills", "reuseWorkerId", "relayId", "agent_end", "agent_settled", "follow_up", "<final_answer>", "recursion prevention", "reason=user_input", "reason=already_terminal", "mode: \"any\""]) assert.ok(team.includes(requirement), requirement);
 	assert.equal(team.match(/32768 remaining tokens/g)?.length, 1);
 });
 

@@ -130,7 +130,7 @@ Pi's session log is append-only. Pruning agents doesn't shrink the file. At 10,0
 These are tools Pi uses internally. You don't need to type them in chat.
 
 1. **Delegate.** `delegate_task` starts a worker with `pi --mode rpc --no-session`. The worker gets a role, a brief and any explicitly requested skills. By default it loads only explicitly configured extensions.
-2. **Wait.** `wait_for_agents` reports unseen decisions, including questions that arrived before the wait began. It doesn't repeat a question you've deferred. A timeout or cancelled wait doesn't mean the task finished.
+2. **Wait.** `wait_for_agents` reports unseen decisions, including questions that arrived before the wait began. It doesn't repeat a question you've deferred. A timeout or cancelled wait doesn't mean the task finished. If you type while it waits, the wait returns so the orchestrator answers you first. It also returns early when a worker finished before the wait and its result hasn't been read. Use `mode: "any"` to return as soon as one worker finishes.
 3. **Decide.** The orchestrator uses `agent_message` with the worker ID, exact `relayId` and answer. If only you can decide, `askUser: true` opens a prompt. Dismissing it leaves the decision pending. The orchestrator can continue other work.
 4. **Read the result.** `agent_end` ends a model loop. Pi may still retry or compact. After `agent_settled`, `agent_result` returns the worker's `<final_answer>` or explains what's missing. Even `all_terminal` can mean a worker stopped with an open question. The orchestrator checks these before reporting success.
 

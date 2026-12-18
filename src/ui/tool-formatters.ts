@@ -1,7 +1,7 @@
 import { truncateToWidth, visibleWidth as measureVisibleWidth } from "@earendil-works/pi-tui";
-import type { TeamManager } from "../control-plane/team-manager.js";
+import { isTerminalWorkerStatus, type TeamManager, type WaitForTerminalResult, type WaitReason } from "../control-plane/team-manager.js";
 import { sanitizeTerminalText } from "./theme.js";
-import type { DelegatedTaskInput, WaitRelay, WorkerRuntimeState, WorkerStatus } from "../types.js";
+import type { DelegatedTaskInput, WorkerRuntimeState, WorkerStatus } from "../types.js";
 import { formatProfileLabel, formatWorkerDisplayId, formatWorkerIdList, formatWorkerLabel, formatWorkerStatusLabel, formatWorkerToolLabel } from "./display-grammar.js";
 import { formatContextBudget } from "./usage-format.js";
 
@@ -85,10 +85,8 @@ export interface ScanSectionInput {
 	empty?: string;
 }
 
-export interface WaitForAgentsFormatInput {
-	reason: "all_terminal" | "timeout" | "aborted" | "relay_raised" | "no_workers";
-	workers: WorkerRuntimeState[];
-	newRelays?: WaitRelay[];
+export interface WaitForAgentsFormatInput extends Omit<WaitForTerminalResult, "reason"> {
+	reason: WaitReason | "no_workers";
 }
 
 type Receipt = ReturnType<TeamManager["reviewReceipt"]>;
@@ -301,6 +299,9 @@ function formatWaitWorkerIds(workers: readonly WorkerRuntimeState[]): string {
 
 function formatWaitReason(reason: WaitForAgentsFormatInput["reason"]): string {
 	if (reason === "all_terminal") return "all agents finished";
+	if (reason === "any_terminal") return "agent(s) finished";
+	if (reason === "already_terminal") return "unread results";
+	if (reason === "user_input") return "user input";
 	if (reason === "relay_raised") return "relay question raised";
 	if (reason === "no_workers") return "no agents";
 	return reason;
@@ -336,9 +337,31 @@ export function formatWaitForAgentsResult(result: WaitForAgentsFormatInput): str
 	if (result.reason === "all_terminal" && result.workers.some(worker => worker.pendingRelayQuestions.length)) {
 		return `Wait: agents settled with pending decisions\nNext: resolve outstanding decisions before treating work as finished. Do not re-prompt a deferred user.\n${formatWorkers(result.workers)}`;
 	} else if (result.reason === "all_terminal") {
+		const unread = result.unread ?? result.workers.map(worker => worker.workerId);
 		lines.push(
 			`${TOOL_SECTION_LABELS.status}: ${result.workers.length} agent(s) finished or stopped`,
-			`${TOOL_SECTION_LABELS.nextAction}: read results for ${formatWaitWorkerIds(result.workers)}.`,
+			unread.length
+				? `${TOOL_SECTION_LABELS.nextAction}: read results for ${formatWorkerIdList(unread)}.`
+				: `${TOOL_SECTION_LABELS.nextAction}: all results already read; synthesize or dispatch next work.`,
+		);
+	} else if (result.reason === "any_terminal") {
+		const finished = result.finished ?? [];
+		const others = result.workers.filter(worker => !finished.some(done => done.workerId === worker.workerId)
+			&& !isTerminalWorkerStatus(worker.status));
+		lines.push(
+			`${TOOL_SECTION_LABELS.status}: ${finished.length} agent(s) finished (${formatWaitWorkerIds(finished)}); ${others.length} other target(s) still active`,
+			`${TOOL_SECTION_LABELS.nextAction}: read results for ${formatWaitWorkerIds(finished)}, dispatch follow-up work, then wait again (mode any) for the rest.`,
+		);
+	} else if (result.reason === "already_terminal") {
+		const unread = formatWorkerIdList(result.unread ?? []);
+		lines.push(
+			`${TOOL_SECTION_LABELS.status}: ${result.unread?.length ?? 0} target(s) already finished with unread results: ${unread}`,
+			`${TOOL_SECTION_LABELS.nextAction}: call agent_result for ${unread} first, then call wait_for_agents again for the rest.`,
+		);
+	} else if (result.reason === "user_input") {
+		lines.push(
+			`${TOOL_SECTION_LABELS.status}: the user sent a message; agents keep running`,
+			`${TOOL_SECTION_LABELS.nextAction}: answer the user first, then call wait_for_agents again. If the message is not visible yet, it is a follow-up: end the turn with a short status.`,
 		);
 	} else if (result.reason === "relay_raised") {
 		const count = result.newRelays?.length ?? 0;
@@ -356,6 +379,7 @@ export function formatWaitForAgentsResult(result: WaitForAgentsFormatInput): str
 			`${TOOL_SECTION_LABELS.nextAction}: inspect status or cancel unwanted agents.`,
 		);
 	}
+	if (result.alreadyTerminal?.length) lines.push(`Already finished (result read): ${formatWorkerIdList(result.alreadyTerminal)}`);
 	appendWaitWorkers(lines, result.workers);
 	return lines.join("\n");
 }

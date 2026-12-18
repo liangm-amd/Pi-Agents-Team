@@ -242,8 +242,15 @@ Persisted state survives reloads via custom-typed session entries, but live work
 | `no_workers` | Tool only: the target list is empty, so no subscription starts. |
 | `aborted` | The wait signal was cancelled. This does not cancel workers. |
 | `relay_raised` | An attached `running`, `waiting_followup` or `idle` target has an unseen decision not marked `awaitingUser`. `details.newRelays` takes priority over `all_terminal` unless `wakeOnRelay: false`. |
-| `all_terminal` | Every target is `idle`, `completed`, `aborted`, `error` or `exited`. Already surfaced, user-deferred or explicitly ignored questions can still be pending. |
+| `already_terminal` | At call time only, and only when some target is still active: a terminal target's current result has not been read via `agent_result`. `details.unread` lists them. |
+| `all_terminal` | Every target that was active at call time is `idle`, `completed`, `aborted`, `error` or `exited`. `details.unread` lists terminal targets whose result was not read. Already surfaced, user-deferred or explicitly ignored questions can still be pending. |
+| `any_terminal` | `mode: "any"` only: at least one target active at call time became terminal (`details.finished`). Checked after `all_terminal`. |
+| `user_input` | `checkUserInput` reported user input, at start or on its poll (default 1 s). Checked after the other start-time reasons. |
 | `timeout` | The deadline elapsed (default five minutes). |
+
+`TeamManager` keeps an in-memory, non-persisted set of workers whose current terminal result was read through `agent_result`. A worker leaves the set when it is seen non-terminal, messaged, reused or pruned. `restore` marks every restored terminal worker as read, so stale results from an earlier runtime never block a wait. Read terminal targets are reported in `details.alreadyTerminal` and excluded from the wait, so a read worker woken by someone else does not hold it open.
+
+The tool's user-input check combines `ctx.hasPendingMessages()` (wrapped in `try`/`catch` for stale contexts) with a counter bumped by Pi `input` events that carry `streamingBehavior` and do not come from an extension. After a `user_input` return, a still-pending message is ignored until the queue drains or a new input event arrives; follow-ups stay queued until the orchestrator's turn ends, so this prevents a wake loop. Input typed during compaction, extension slash commands and input handled by another extension are not detected.
 
 The extension's per-manager `DecisionInbox` catches decisions raised before the first wait, even if the worker has already settled. Returning a decision marks it surfaced, not answered. Standalone manager waits without an inbox compare against their initial snapshot instead.
 

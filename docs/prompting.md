@@ -60,7 +60,10 @@ After delegation or a wake, call `wait_for_agents` with the worker IDs. Omit the
 | Reason | Next step |
 |---|---|
 | `relay_raised` | Handle `details.newRelays` now, even if the worker is already idle. An unseen decision takes priority over `all_terminal`, including one raised before the first wait. |
-| `all_terminal` | Read `agent_result` once per worker. Check pending questions, diagnostics and the current deliverable before synthesizing. Terminal status alone proves neither success nor readiness for reuse. |
+| `all_terminal` | Read `agent_result` once per worker in `details.unread`. Check pending questions, diagnostics and the current deliverable before synthesizing. Terminal status alone proves neither success nor readiness for reuse. |
+| `any_terminal` | `mode: "any"` only. Read `details.finished`, dispatch dependent work, then wait again for the rest. |
+| `already_terminal` | A target finished before the wait and its result is unread. Call `agent_result` for `details.unread` first, then wait again. |
+| `user_input` | The user wrote while you waited. Answer first, then wait again. If the message is not visible yet, it is a queued follow-up: end the turn with a short status. |
 | `timeout` | Five minutes by default. Wait again for active work or inspect status once. |
 | `aborted` | The wait was cancelled, not necessarily the workers. Check what still needs supervision. |
 | `no_workers` | The tool had no targets. Check delegation; an explicit unknown or removed ID is an error instead. |

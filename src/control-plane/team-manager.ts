@@ -191,6 +191,39 @@ interface WriteReservation extends WriteOwner {
 	prompted: boolean;
 }
 
+/** Why a wait returned early for the orchestrator's own user. */
+export interface WaitUserInput {
+	via: "input_event" | "pending_messages";
+	streamingBehavior?: "steer" | "followUp";
+}
+
+export type WaitReason = "all_terminal" | "any_terminal" | "already_terminal" | "user_input" | "timeout" | "aborted" | "relay_raised";
+
+export interface WaitForTerminalOptions {
+	timeoutMs?: number;
+	signal?: AbortSignal;
+	wakeOnRelay?: boolean;
+	inbox?: DecisionInbox;
+	/** "all" (default) waits for every target; "any" returns once one target active at call time finishes. */
+	mode?: "all" | "any";
+	/** Polled at start and every userInputPollMs; a returned value ends the wait with reason=user_input. */
+	checkUserInput?: () => WaitUserInput | undefined;
+	userInputPollMs?: number;
+}
+
+export interface WaitForTerminalResult {
+	reason: WaitReason;
+	workers: WorkerRuntimeState[];
+	newRelays?: WaitRelay[];
+	/** mode=any: targets that became terminal during this wait. */
+	finished?: WorkerRuntimeState[];
+	/** Terminal targets whose current result has not been read via agent_result. */
+	unread?: string[];
+	/** Targets already terminal (and read) at call time; they do not block the wait. */
+	alreadyTerminal?: string[];
+	userInput?: WaitUserInput;
+}
+
 export type PlanContext = Pick<DelegateTaskRequest, "cwd" | "projectTrusted" | "projectTrustRoot" | "orchestratorModel" | "orchestratorThinkingLevel">;
 
 export class TeamManager {
@@ -212,6 +245,8 @@ export class TeamManager {
 	private readonly activePingTimeoutMs: number;
 	private readonly broadcastTimeoutMs: number;
 	private readonly pendingReplies = new Set<string>();
+	/** Workers whose current terminal result was read via agent_result. */
+	private readonly resultsRead = new Set<string>();
 	private readonly activeRefreshes = new Map<string, Promise<ActiveRefreshOutcome>>();
 	readonly displayCost: boolean;
 	private readonly costs = new WorkerCostAttribution();
@@ -238,6 +273,7 @@ export class TeamManager {
 		this.displayCost = options?.displayCost !== false;
 		this.workerManager.onEvent((worker, event) => {
 			const { workerId, status } = worker.state;
+			if (!isTerminalWorkerStatus(status)) this.resultsRead.delete(workerId);
 			const owner = this.writers.get(workerId);
 			if (owner && event.type === "worker_error" && event.outcomeUnknown && !owner.stopping) {
 				// Transport failure is not proof Pi rejected the prompt. Stop the process
@@ -335,6 +371,12 @@ export class TeamManager {
 		}
 		this.costs.clear();
 		this.registry.restore(restored);
+		// Restored results belong to an earlier runtime; treat them as read so
+		// stale entries never block a wait. Waits still return them in workers.
+		this.resultsRead.clear();
+		for (const worker of this.registry.listWorkers()) {
+			if (isTerminalWorkerStatus(worker.status)) this.resultsRead.add(worker.workerId);
+		}
 		for (const worker of this.registry.listWorkers()) {
 			const match = /^w(\d+)$/.exec(worker.workerId);
 			if (match) this.workerCounter = Math.max(this.workerCounter, Number(match[1]));
@@ -840,6 +882,12 @@ export class TeamManager {
 		};
 	}
 
+	/** Record that the orchestrator read this worker's current terminal result. */
+	markResultRead(workerId: string): void {
+		const worker = this.registry.getWorker(workerId);
+		if (worker && isTerminalWorkerStatus(worker.status)) this.resultsRead.add(workerId);
+	}
+
 	verifyWorker(workerId: string, taskId: string, approve?: ApproveCheck, signal?: AbortSignal, validate?: (entry: VerificationEvidence) => boolean) {
 		return this.registry.verifyWorker(workerId, taskId, () => this.workerManager.getVerificationRun(workerId), approve, signal, validate);
 	}
@@ -913,6 +961,7 @@ export class TeamManager {
 	): Promise<AgentMessageResult> {
 		const worker = this.requireReachableWorker(workerId);
 		const previousStatus = worker.status;
+		this.resultsRead.delete(workerId);
 		if (relayId !== undefined) {
 			const relay = this.requireAvailableRelay(worker, relayId);
 			if (!message.trim()) throw new Error("A relay reply requires an explicit answer.");
@@ -1196,6 +1245,7 @@ export class TeamManager {
 			this.stopReview(resolvedId);
 			this.reviews.delete(resolvedId);
 			preparedWorker = this.workerManager.prepareWorkerReuse(resolvedId, task);
+			this.resultsRead.delete(resolvedId);
 		} catch (error) {
 			this.releaseWrite(owner);
 			throw error;
@@ -1319,6 +1369,7 @@ export class TeamManager {
 		for (const worker of terminal) {
 			// The runtime may have published a newer total during disposal.
 			this.writers.delete(worker.workerId);
+			this.resultsRead.delete(worker.workerId);
 			this.costs.remove(worker.workerId);
 			const result = this.registry.removeWorker(worker.workerId);
 			if (result) removed.push(result);
@@ -1342,14 +1393,7 @@ export class TeamManager {
 		return aggregateWorkerUsage(this.registry.listWorkers(), this.registry.getPrunedWorkerUsageTotals());
 	}
 
-	async waitForTerminal(
-		targetIds: string[],
-		options: { timeoutMs?: number; signal?: AbortSignal; wakeOnRelay?: boolean; inbox?: DecisionInbox } = {},
-	): Promise<{
-		reason: "all_terminal" | "timeout" | "aborted" | "relay_raised";
-		workers: WorkerRuntimeState[];
-		newRelays?: WaitRelay[];
-	}> {
+	async waitForTerminal(targetIds: string[], options: WaitForTerminalOptions = {}): Promise<WaitForTerminalResult> {
 		const resolved = targetIds
 			.map((id) => this.resolveWorkerId(id) ?? id)
 			.filter((id, index, arr) => arr.indexOf(id) === index);
@@ -1360,22 +1404,43 @@ export class TeamManager {
 		// An orchestrator inbox spans waits so a fast decision raised before the
 		// first subscription isn't missed. Standalone callers watch for changes.
 		const baseline = new Set(pendingDecisions(initial).map(q => q.relayId));
-		const outcome = (workers: WorkerRuntimeState[]) => {
+		const initiallyTerminal = new Set(initial.filter(w => isTerminalWorkerStatus(w.status)).map(w => w.workerId));
+		// Read results don't block; the wait covers targets that were active at call time.
+		const alreadyTerminal = [...initiallyTerminal].filter(id => this.resultsRead.has(id));
+		const pendingTargets = resolved.filter(id => !initiallyTerminal.has(id));
+		const unreadOf = (workers: WorkerRuntimeState[]) =>
+			workers.filter(w => isTerminalWorkerStatus(w.status) && !this.resultsRead.has(w.workerId)).map(w => w.workerId);
+		const withContext = (result: WaitForTerminalResult): WaitForTerminalResult =>
+			alreadyTerminal.length ? { ...result, alreadyTerminal } : result;
+		const outcome = (workers: WorkerRuntimeState[], atStart = false): WaitForTerminalResult | undefined => {
 			if (workers.length !== resolved.length) {
 				const missing = resolved.filter(id => !workers.some(w => w.workerId === id));
 				throw new Error(`Unknown or removed wait target: ${missing.join(", ")}. Check agent_status before waiting again.`);
 			}
-			if (options.signal?.aborted) return { reason: "aborted" as const, workers };
+			if (options.signal?.aborted) return withContext({ reason: "aborted", workers });
 			if (wakeOnRelay) {
 				const newRelays = options.inbox?.unseen(workers) ?? pendingDecisions(workers).filter(q => !q.awaitingUser && !baseline.has(q.relayId));
 				if (newRelays.length) {
 					options.inbox?.markSurfaced(newRelays);
-					return { reason: "relay_raised" as const, workers, newRelays };
+					return withContext({ reason: "relay_raised", workers, newRelays });
 				}
 			}
-			if (workers.every(worker => isTerminalWorkerStatus(worker.status))) return { reason: "all_terminal" as const, workers };
+			const settled = (id: string) => isTerminalWorkerStatus(workers.find(w => w.workerId === id)!.status);
+			if (pendingTargets.every(settled)) return withContext({ reason: "all_terminal", workers, unread: unreadOf(workers) });
+			if (atStart) {
+				const unread = unreadOf(workers);
+				if (unread.length) return withContext({ reason: "already_terminal", workers, unread });
+			}
+			if (options.mode === "any") {
+				const finished = workers.filter(w => !initiallyTerminal.has(w.workerId) && isTerminalWorkerStatus(w.status));
+				if (finished.length) return withContext({ reason: "any_terminal", workers, finished });
+			}
 		};
-		const ready = outcome(initial);
+		const userInput = (workers: WorkerRuntimeState[]): WaitForTerminalResult | undefined => {
+			const input = options.checkUserInput?.();
+			return input ? withContext({ reason: "user_input", workers, userInput: input }) : undefined;
+		};
+		const ready = outcome(initial, true) ?? userInput(initial);
 		if (ready) return ready;
 
 		return new Promise((resolve, reject) => {
@@ -1385,14 +1450,16 @@ export class TeamManager {
 			const cleanup = () => {
 				settled = true;
 				this.events.off("state_change", listener);
-				if (timer) clearTimeout(timer);
+				clearTimeout(timer);
+				if (poll) clearInterval(poll);
 				if (options.signal) options.signal.removeEventListener("abort", onAbort);
 			};
 
-			const listener = () => {
+			const check = (inputOnly: boolean) => {
 				if (settled) return;
 				try {
-					const result = outcome(snapshotTargets());
+					const workers = snapshotTargets();
+					const result = inputOnly ? userInput(workers) : outcome(workers);
 					if (!result) return;
 					resolve(result);
 				} catch (error) {
@@ -1400,12 +1467,14 @@ export class TeamManager {
 				}
 				cleanup();
 			};
+			const listener = () => check(false);
 			const finish = (reason: "aborted" | "timeout") => {
 				cleanup();
-				resolve({ reason, workers: snapshotTargets() });
+				resolve(withContext({ reason, workers: snapshotTargets() }));
 			};
 			const onAbort = () => finish("aborted");
 			const timer = setTimeout(() => finish("timeout"), timeoutMs);
+			const poll = options.checkUserInput ? setInterval(() => check(true), options.userInputPollMs ?? 1000) : undefined;
 			this.events.on("state_change", listener);
 			options.signal?.addEventListener("abort", onAbort);
 		});

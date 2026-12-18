@@ -12,7 +12,7 @@ import {
 	type CompactPersistenceMeasurement,
 } from "../../src/control-plane/persistence.js";
 import { buildOrchestratorPromptBundle } from "../../src/prompts/contracts.js";
-import { TeamManager, isTerminalWorkerStatus, type AgentResult } from "../../src/control-plane/team-manager.js";
+import { TeamManager, isTerminalWorkerStatus, type AgentResult, type WaitUserInput } from "../../src/control-plane/team-manager.js";
 import { aggregateWorkerUsage } from "../../src/usage.js";
 import { DecisionInbox } from "../../src/control-plane/decision-inbox.js";
 import { promptForDecision } from "../../src/ui/decision-prompt.js";
@@ -105,6 +105,8 @@ const WaitForAgentsSchema = Type.Object({
 	workerIds: Type.Optional(Type.Array(Type.String(), { description: "Worker ids to wait on, or omit to wait on every tracked worker." })),
 	timeoutMs: Type.Optional(Type.Number({ description: "Maximum wait in milliseconds, or omit to use 300000 (5 min)." })),
 	wakeOnRelay: Type.Optional(Type.Boolean({ description: "Return early with reason=relay_raised when any target raises a new relay question. Omit for the default true behavior so the orchestrator can answer mid-flight without waiting for every worker to finish." })),
+	wakeOnUserInput: Type.Optional(Type.Boolean({ description: "Return early with reason=user_input when the user sends a message while you wait. Omit for the default true behavior so the user is answered before the team finishes." })),
+	mode: Type.Optional(Type.Union([Type.Literal("all"), Type.Literal("any")], { description: 'Wait mode: "all" (default) returns when every target is terminal; "any" returns with reason=any_terminal as soon as one target that was active at call time finishes (listed as finished), so you can dispatch more work while others keep running.' })),
 }, { additionalProperties: false });
 
 type ExtensionAPIWithThinkingLevel = ExtensionAPI & {
@@ -502,6 +504,34 @@ export default function (pi: ExtensionAPI): void {
 	});
 	let teamState = createDefaultTeamState(activeProjectConfig.config);
 	let activeContext: ExtensionContext | undefined;
+	// User messages typed while a tool runs. wait_for_agents wakes on new ones;
+	// a message still queued after a user_input wake (a follow-up waits for the
+	// turn to end) is ignored until the queue drains, so waits cannot loop.
+	let userInputEvents = { count: 0, streamingBehavior: undefined as "steer" | "followUp" | undefined };
+	// Input-event count when a user_input wake was returned; undefined = no suppression.
+	let pendingInputAnsweredAt: number | undefined;
+	pi.on("input", (event) => {
+		if (event.streamingBehavior && event.source !== "extension") {
+			userInputEvents = { count: userInputEvents.count + 1, streamingBehavior: event.streamingBehavior };
+		}
+		return { action: "continue" };
+	});
+	const userInputCheck = (ctx: ExtensionContext | undefined): (() => WaitUserInput | undefined) => {
+		const startCount = userInputEvents.count;
+		return () => {
+			if (userInputEvents.count > startCount) return { via: "input_event", streamingBehavior: userInputEvents.streamingBehavior };
+			let pending: boolean;
+			try {
+				pending = ctx?.hasPendingMessages() === true;
+			} catch {
+				// A context from before /reload may throw; fall back to input events.
+				return undefined;
+			}
+			if (!pending) pendingInputAnsweredAt = undefined;
+			const suppressed = pendingInputAnsweredAt !== undefined && userInputEvents.count <= pendingInputAnsweredAt;
+			return pending && !suppressed ? { via: "pending_messages" } : undefined;
+		};
+	};
 	let detachTeamManagerListener = (_flushPersistence?: boolean) => {};
 	const persistenceJournal = new CompactPersistenceJournal();
 	const persistenceGrowth = createPersistenceGrowthMonitor((message) => {
@@ -1246,6 +1276,7 @@ export default function (pi: ExtensionAPI): void {
 					},
 				};
 			}
+			teamManager.markResultRead(workerId);
 			const compactResult = formatWorkerCompact(result.worker, teamManager.reviewReceipt(workerId));
 			return {
 				content: [{ type: "text", text: compactResult }],
@@ -1316,11 +1347,11 @@ export default function (pi: ExtensionAPI): void {
 	pi.registerTool({
 		name: "wait_for_agents",
 		label: "Wait for Agents",
-		description: "Block until every target worker reaches a terminal status (idle, completed, aborted, error, exited) or until a target has an unseen decision (including one raised before waiting). Also honors a timeout. Returns reason=all_terminal, relay_raised (with newRelays listed), timeout, aborted, or wrapper-only no_workers when no targets are tracked. Prefer this over repeated ping_agents polling — it consumes no tokens while waiting. Use it after delegate_task; when it returns relay_raised, answer via agent_message with the matching relayId and call wait_for_agents again to resume.",
+		description: "Block until every target worker reaches a terminal status (idle, completed, aborted, error, exited) or until a target has an unseen decision (including one raised before waiting). Also honors a timeout. Returns reason=all_terminal (with unread results listed), any_terminal (mode=any; finished listed), already_terminal (a target already finished with a result you have not read via agent_result; read it first), user_input (the user sent a message; answer them first), relay_raised (with newRelays listed), timeout, aborted, or wrapper-only no_workers when no targets are tracked. Targets whose result you already read are reported as alreadyTerminal and do not block. Prefer this over repeated ping_agents polling — it consumes no tokens while waiting. Use it after delegate_task; when it returns relay_raised, answer via agent_message with the matching relayId and call wait_for_agents again to resume.",
 		parameters: WaitForAgentsSchema,
 		constrainedSampling: PREFERRED_JSON_SCHEMA_SAMPLING,
 		renderCall: renderAgentToolCallTitle("wait_for_agents"),
-		async execute(_toolCallId, params, signal) {
+		async execute(_toolCallId, params, signal, _update, ctx) {
 			ensureNotReloading();
 			const targetIds = params.workerIds?.length
 				? params.workerIds.map((id) => teamManager.resolveWorkerId(id) ?? id)
@@ -1329,7 +1360,10 @@ export default function (pi: ExtensionAPI): void {
 				? { reason: "no_workers", workers: [] }
 				: await teamManager.waitForTerminal(targetIds, {
 					timeoutMs: params.timeoutMs ?? 300_000, signal, wakeOnRelay: params.wakeOnRelay !== false, inbox,
+					mode: params.mode === "any" ? "any" : "all",
+					...(params.wakeOnUserInput !== false && { checkUserInput: userInputCheck(ctx) }),
 				});
+			if (details.reason === "user_input") pendingInputAnsweredAt = userInputEvents.count;
 			return {
 				content: [{ type: "text", text: formatWaitForAgentsResult(details) }],
 				details: { ...details, workers: details.workers.map(worker => workerDetails(worker, teamManager.displayCost)) },

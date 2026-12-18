@@ -314,6 +314,49 @@ test("wait formatter distinguishes aborted waits", () => {
 	assert.match(text, /Workers:\n- w1 \(fixer\) · Running/);
 });
 
+test("wait formatter lists finished agents for any_terminal", () => {
+	const text = formatWaitForAgentsResult({
+		reason: "any_terminal",
+		workers: [makeWorker({ status: "completed" }), makeWorker({ workerId: "w2", profileName: "reviewer", status: "running" })],
+		finished: [makeWorker({ status: "completed" })],
+	});
+	assert.match(text, /^Wait: agent\(s\) finished/);
+	assert.match(text, /Status: 1 agent\(s\) finished \(w1\); 1 other target\(s\) still active/);
+	assert.match(text, /Next: read results for w1, dispatch follow-up work, then wait again \(mode any\) for the rest\./);
+});
+
+test("wait formatter tells the orchestrator to read already-terminal results first", () => {
+	const text = formatWaitForAgentsResult({
+		reason: "already_terminal",
+		workers: [makeWorker({ status: "completed" }), makeWorker({ workerId: "w2", profileName: "reviewer", status: "running" })],
+		unread: ["w1"],
+	});
+	assert.match(text, /^Wait: unread results/);
+	assert.match(text, /Status: 1 target\(s\) already finished with unread results: w1/);
+	assert.match(text, /Next: call agent_result for w1 first, then call wait_for_agents again for the rest\./);
+});
+
+test("wait formatter tells the orchestrator to answer user input first", () => {
+	const text = formatWaitForAgentsResult({
+		reason: "user_input",
+		workers: [makeWorker({ status: "running" })],
+		userInput: { via: "input_event", streamingBehavior: "steer" },
+	});
+	assert.match(text, /^Wait: user input/);
+	assert.match(text, /Status: the user sent a message; agents keep running/);
+	assert.match(text, /Next: answer the user first, then call wait_for_agents again\. If the message is not visible yet, it is a follow-up: end the turn with a short status\./);
+	assert.match(text, /Workers:\n- w1 \(fixer\) · Running/);
+});
+
+test("wait formatter narrows all_terminal reads to unread results and lists read targets", () => {
+	const workers = [makeWorker({ status: "completed" }), makeWorker({ workerId: "w2", profileName: "reviewer", status: "idle" })];
+	const partial = formatWaitForAgentsResult({ reason: "all_terminal", workers, unread: ["w2"], alreadyTerminal: ["w1"] });
+	assert.match(partial, /Next: read results for w2\./);
+	assert.match(partial, /Already finished \(result read\): w1/);
+	const none = formatWaitForAgentsResult({ reason: "all_terminal", workers, unread: [] });
+	assert.match(none, /Next: all results already read; synthesize or dispatch next work\./);
+});
+
 test("wait formatter explains no_workers wrapper outcome", () => {
 	const text = formatWaitForAgentsResult({ reason: "no_workers", workers: [] });
 	assert.equal(text, "Wait: no agents\nStatus: no agents tracked\nNext: delegate a task first.");

@@ -257,7 +257,7 @@ test("extension registers control-plane tools and operator commands", () => {
 		agent_status: ["workerId"],
 		agent_message: ["delivery", "relayId", "askUser", "writeScopeOverride"],
 		ping_agents: ["workerIds", "mode"],
-		wait_for_agents: ["workerIds", "timeoutMs", "wakeOnRelay"],
+		wait_for_agents: ["workerIds", "timeoutMs", "wakeOnRelay", "wakeOnUserInput", "mode"],
 	};
 	function validate(name: string, args: Record<string, unknown>): Record<string, unknown> {
 		const tool = tools.find((candidate) => candidate.name === name)!;
@@ -280,6 +280,8 @@ test("extension registers control-plane tools and operator commands", () => {
 	assert.deepEqual(validate("delegate_task", { title: "Read", goal: "Check", profileName: "custom-role", contextHints: ["Keep scope"], skills: [], pathScopeAllowWrite: false }),
 		{ title: "Read", goal: "Check", profileName: "custom-role", contextHints: ["Keep scope"], skills: [], pathScopeAllowWrite: false });
 	assert.throws(() => validate("ping_agents", { mode: "wrong" }), /Validation failed/);
+	assert.throws(() => validate("wait_for_agents", { mode: "wrong" }), /Validation failed/);
+	assert.deepEqual(validate("wait_for_agents", { mode: "any", wakeOnUserInput: "false" }), { mode: "any", wakeOnUserInput: false });
 	assert.throws(() => validate("agent_message", { workerId: "w1", message: "test", delivery: "wrong" }), /Validation failed/);
 	assert.throws(() => validate("delegate_task", { title: "x", goal: "x" }), /Validation failed/);
 	assert.ok(events.includes("session_start"));
@@ -314,6 +316,78 @@ test("wait and agent_message surface and answer the second decision without appr
 	assert.equal(sent.details.relayId, second.relayId);
 	assert.deepEqual(sent.details.worker.pendingRelayQuestions.map((q: { relayId: string }) => q.relayId), [first.relayId]);
 	assert.match(transport.commands.find(command => command.type === "steer")!.message!, /Select branch\?[\s\S]*Use dev/);
+});
+
+test("wait_for_agents wakes on user input without looping on a still-pending follow-up", async t => {
+	const tools: RegisteredTool[] = [];
+	const handlers = new Map<string, (...args: any[]) => any>();
+	extension({ registerTool(tool: RegisteredTool) { tools.push(tool); }, registerCommand() {},
+		on(name: string, handler: (...args: any[]) => any) { handlers.set(name, handler); }, appendEntry() {}, sendMessage() {} } as any);
+	const wait = tools.find(tool => tool.name === "wait_for_agents")!.execute!;
+	const input = handlers.get("input")!;
+	assert.ok(input, "wait_for_agents listens to input events");
+	let during: (() => void) | undefined;
+	let captured: any;
+	t.mock.method(TeamManager.prototype, "waitForTerminal", async (_ids: string[], options: any) => {
+		captured = options;
+		during?.();
+		const userInput = options.checkUserInput?.();
+		return userInput ? { reason: "user_input", workers: [], userInput } : { reason: "timeout", workers: [] };
+	});
+	let pending = true;
+	const ctx = { cwd: process.cwd(), hasPendingMessages: () => pending };
+	const run = async (params: Record<string, unknown> = {}, context: unknown = ctx) => (await wait("wait", { workerIds: ["w1"], timeoutMs: 10, ...params }, undefined, undefined, context)).details;
+
+	const first = await run();
+	assert.equal(first.reason, "user_input");
+	assert.deepEqual(first.userInput, { via: "pending_messages" });
+	assert.equal((await run()).reason, "timeout", "a still-pending message must not wake the next wait");
+
+	during = () => assert.deepEqual(input({ type: "input", text: "hi", source: "interactive", streamingBehavior: "followUp" }), { action: "continue" });
+	const fresh = await run();
+	assert.equal(fresh.reason, "user_input", "new input still wakes while a message is pending");
+	assert.deepEqual(fresh.userInput, { via: "input_event", streamingBehavior: "followUp" });
+
+	during = () => {
+		input({ type: "input", text: "x", source: "extension", streamingBehavior: "steer" });
+		input({ type: "input", text: "idle", source: "interactive" });
+	};
+	assert.equal((await run()).reason, "timeout", "extension and idle input are ignored");
+	during = undefined;
+
+	pending = false;
+	assert.equal((await run()).reason, "timeout");
+	pending = true;
+	const text = (await wait("wait", { workerIds: ["w1"] }, undefined, undefined, ctx)).content[0].text;
+	assert.match(text, /Next: answer the user first/, "suppression clears once the queue drains");
+
+	input({ type: "input", text: "between waits", source: "interactive", streamingBehavior: "steer" });
+	assert.equal((await run()).reason, "user_input", "input queued between waits is not suppressed");
+	assert.equal((await run()).reason, "timeout");
+
+	assert.equal((await run({}, { hasPendingMessages() { throw new Error("stale ctx"); } })).reason, "timeout");
+	assert.equal((await run({}, {})).reason, "timeout");
+	assert.equal((await run()).reason, "timeout", "a throwing context keeps the suppression");
+	await run({ wakeOnUserInput: false });
+	assert.equal(captured.checkUserInput, undefined);
+	await run({ mode: "any" });
+	assert.equal(captured.mode, "any");
+	await run();
+	assert.equal(captured.mode, "all");
+});
+
+test("agent_result marks only terminal results as read", async t => {
+	const tools: RegisteredTool[] = [];
+	extension({ registerTool(tool: RegisteredTool) { tools.push(tool); }, registerCommand() {}, on() {}, appendEntry() {}, sendMessage() {} } as any);
+	const worker = { ...makeWidgetState().activeWorkers.w1!, status: "running" as WorkerRuntimeState["status"], finalAnswer: "answer" };
+	t.mock.method(TeamManager.prototype, "getWorkerResult", () => ({ worker }));
+	const marked = t.mock.method(TeamManager.prototype, "markResultRead", () => {});
+	const result = tools.find(tool => tool.name === "agent_result")!.execute!;
+	await result("call", { workerId: "w1" });
+	assert.equal(marked.mock.callCount(), 0);
+	worker.status = "completed";
+	await result("call", { workerId: "w1" });
+	assert.deepEqual(marked.mock.calls.map(call => call.arguments), [["w1"]]);
 });
 
 test("Pi toolResult history never copies live briefs from any team tool", async t => {
