@@ -531,7 +531,7 @@ Read `details.reason` and follow `Next:`. Workers and cache warming may still in
 
 Terminal for waiting: `idle`, `completed`, `aborted`, `error`, `exited`. Not terminal: `starting`, `running`, `waiting_followup`.
 
-Targets that were already terminal when the wait started, and whose result was already read, appear in `details.alreadyTerminal` and do not block the wait. If such a worker is woken during the wait, the wait covers it again. Workers restored after a reload or resume, and workers stopped with `agent_cancel`, count as read. Messages queued by other extensions do not trigger `user_input`.
+Targets that were already terminal when the wait started, and whose result was already read, appear in `details.alreadyTerminal` and do not block the wait. If such a worker is woken during the wait, the wait covers it again. Workers restored after a reload or resume, and workers whose running work was stopped with `agent_cancel`, count as read. Messages queued by other extensions do not normally trigger `user_input`.
 
 ```text
 Wait: all agents finished

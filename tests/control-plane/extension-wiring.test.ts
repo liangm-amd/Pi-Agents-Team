@@ -385,14 +385,39 @@ test("wait_for_agents wakes on user input without looping on a still-pending fol
 	assert.equal(captured.mode, "all");
 });
 
-test("agent_cancel marks the cancelled worker's result as read", async t => {
+test("agent_cancel marks a result read only when it stopped a non-terminal worker", async t => {
 	const tools: RegisteredTool[] = [];
 	extension({ registerTool(tool: RegisteredTool) { tools.push(tool); }, registerCommand() {}, on() {}, appendEntry() {}, sendMessage() {} } as any);
 	const worker = { ...makeWidgetState().activeWorkers.w1!, status: "aborted" as WorkerRuntimeState["status"] };
+	let before: WorkerRuntimeState["status"] = "idle";
+	t.mock.method(TeamManager.prototype, "getWorkerStatus", () => ({ ...worker, status: before }));
 	t.mock.method(TeamManager.prototype, "cancelWorker", async () => ({ worker }));
 	const marked = t.mock.method(TeamManager.prototype, "markResultRead", () => {});
-	await tools.find(tool => tool.name === "agent_cancel")!.execute!("call", { workerId: "w1" });
+	const cancel = tools.find(tool => tool.name === "agent_cancel")!.execute!;
+	await cancel("call", { workerId: "w1" });
+	assert.equal(marked.mock.callCount(), 0, "closing an already-finished worker leaves its unread result unread");
+	before = "running";
+	await cancel("call", { workerId: "w1" });
 	assert.deepEqual(marked.mock.calls.map(call => call.arguments), [["w1"]]);
+});
+
+test("agent_start advances the user-input floor so stale input cannot count extension-queued messages", async t => {
+	const tools: RegisteredTool[] = [];
+	const handlers = new Map<string, (...args: any[]) => any>();
+	extension({ registerTool(tool: RegisteredTool) { tools.push(tool); }, registerCommand() {},
+		on(name: string, handler: (...args: any[]) => any) { handlers.set(name, handler); }, appendEntry() {}, sendMessage() {} } as any);
+	const wait = tools.find(tool => tool.name === "wait_for_agents")!.execute!;
+	t.mock.method(TeamManager.prototype, "waitForTerminal", async (_ids: string[], options: any) => {
+		const userInput = options.checkUserInput?.();
+		return userInput ? { reason: "user_input", workers: [], userInput } : { reason: "timeout", workers: [] };
+	});
+	const ctx = { cwd: process.cwd(), hasUI: false, hasPendingMessages: () => true };
+	handlers.get("input")!({ type: "input", text: "earlier", source: "interactive", streamingBehavior: "steer" });
+	await handlers.get("agent_start")!({ type: "agent_start" }, ctx);
+	const result = await wait("wait", { workerIds: ["w1"], timeoutMs: 10 }, undefined, undefined, ctx);
+	assert.equal(result.details.reason, "timeout");
+	handlers.get("input")!({ type: "input", text: "now", source: "interactive", streamingBehavior: "followUp" });
+	assert.equal((await wait("wait", { workerIds: ["w1"], timeoutMs: 10 }, undefined, undefined, ctx)).details.reason, "user_input");
 });
 
 test("agent_result marks only terminal results as read", async t => {

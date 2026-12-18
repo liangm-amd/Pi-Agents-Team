@@ -350,10 +350,16 @@ export function formatWaitForAgentsResult(result: WaitForAgentsFormatInput): str
 		const finished = (result.finished ?? []).filter(worker => terminalIds.has(worker.workerId));
 		const others = result.workers.filter(worker => !finished.some(done => done.workerId === worker.workerId)
 			&& !isTerminalWorkerStatus(worker.status));
+		const decided = finished.filter(worker => worker.pendingRelayQuestions.length);
 		lines.push(
-			`${TOOL_SECTION_LABELS.status}: ${finished.length} agent(s) finished (${formatWaitWorkerIds(finished)}); ${others.length} other target(s) still active`,
-			`${TOOL_SECTION_LABELS.nextAction}: read results for ${formatWaitWorkerIds(finished)}, dispatch follow-up work, then wait again (mode any) for the rest.`,
+			`${TOOL_SECTION_LABELS.status}: ${finished.length} agent(s) finished (${formatWaitWorkerIds(finished)}); ${others.length ? `${others.length} other target(s) still active` : "no other target is active"}`,
 		);
+		if (decided.length) {
+			lines.push(`${TOOL_SECTION_LABELS.nextAction}: resolve outstanding decisions for ${formatWaitWorkerIds(decided)} before treating work as finished. Do not re-prompt a deferred user.`);
+		}
+		lines.push(others.length
+			? `${TOOL_SECTION_LABELS.nextAction}: read results for ${formatWaitWorkerIds(finished)}, dispatch follow-up work, then wait again (mode any) for the rest.`
+			: `${TOOL_SECTION_LABELS.nextAction}: read results for ${formatWaitWorkerIds(finished)}.`);
 	} else if (result.reason === "already_terminal") {
 		const unread = formatWorkerIdList(result.unread ?? []);
 		lines.push(

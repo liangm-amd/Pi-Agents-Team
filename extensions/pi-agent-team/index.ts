@@ -505,8 +505,8 @@ export default function (pi: ExtensionAPI): void {
 	let teamState = createDefaultTeamState(activeProjectConfig.config);
 	let activeContext: ExtensionContext | undefined;
 	// User messages typed while a tool runs. wait_for_agents wakes on new ones.
-	// A queued message counts only if user input arrived after the later of the
-	// last observed drain, extension load and the last user_input wake. This
+	// A queued message counts only if user input arrived after the latest of the
+	// last observed drain, extension load, agent start and the last user_input wake. This
 	// ignores extension-queued messages and a follow-up still queued after a
 	// wake (it waits for the turn to end), so waits cannot loop.
 	let userInputEvents = { count: 0, streamingBehavior: undefined as "steer" | "followUp" | undefined };
@@ -1389,9 +1389,11 @@ export default function (pi: ExtensionAPI): void {
 		async execute(_toolCallId, params) {
 			ensureNotReloading();
 			const workerId = teamManager.resolveWorkerId(params.workerId) ?? params.workerId;
+			const before = teamManager.getWorkerStatus(workerId)?.status;
 			const result = await teamManager.cancelWorker(workerId);
-			// The cancel receipt is the orchestrator's read of this outcome.
-			teamManager.markResultRead(workerId);
+			// Stopping live work is the orchestrator's read of that outcome; closing
+			// an already-finished worker leaves an unread result unread.
+			if (before && !isTerminalWorkerStatus(before)) teamManager.markResultRead(workerId);
 			return {
 				content: [{ type: "text", text: `Cancelled ${formatWorkerLabel(result.worker)}.` }],
 				details: resultDetails(result, teamManager.displayCost),
@@ -1528,7 +1530,9 @@ export default function (pi: ExtensionAPI): void {
 	}
 
 	pi.on("agent_start", async (_event, ctx) => {
-
+		// Earlier user input was delivered before this run started; only newer
+		// input may make a queued message count as user input.
+		pendingInputFloor = userInputEvents.count;
 		activeContext = ctx;
 		orchestratorWorking = true;
 		releaseCancelledTreeNavigation();

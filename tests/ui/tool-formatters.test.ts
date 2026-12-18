@@ -370,6 +370,19 @@ test("wait formatter never lists non-terminal workers as finished", () => {
 	assert.match(all, /Next: read results for w2\./);
 });
 
+test("wait formatter any_terminal flags open decisions and drops wait-again when nothing is active", () => {
+	const relay = { relayId: "r1", taskId: "t1", workerId: "w1", question: "Ship?", assumption: "no", urgency: "high" as const, createdAt: 1 };
+	const decided = makeWorker({ status: "idle", pendingRelayQuestions: [relay] });
+	const running = makeWorker({ workerId: "w2", profileName: "reviewer", status: "running" });
+	const withOthers = formatWaitForAgentsResult({ reason: "any_terminal", workers: [decided, running], finished: [decided] });
+	assert.match(withOthers, /Next: resolve outstanding decisions for w1 before treating work as finished\. Do not re-prompt a deferred user\./);
+	assert.match(withOthers, /wait again \(mode any\) for the rest/);
+	const last = formatWaitForAgentsResult({ reason: "any_terminal", workers: [makeWorker({ status: "idle" })], finished: [makeWorker({ status: "idle" })] });
+	assert.match(last, /Status: 1 agent\(s\) finished \(w1\); no other target is active/);
+	assert.match(last, /Next: read results for w1\./);
+	assert.doesNotMatch(last, /wait again|decisions/);
+});
+
 test("wait formatter explains no_workers wrapper outcome", () => {
 	const text = formatWaitForAgentsResult({ reason: "no_workers", workers: [] });
 	assert.equal(text, "Wait: no agents\nStatus: no agents tracked\nNext: delegate a task first.");
