@@ -4,9 +4,9 @@
 
 ### Waiting for agents
 
-- `wait_for_agents` returns `user_input` when you send a message while the orchestrator waits, so it answers you first. Set `wakeOnUserInput: false` to keep waiting. A queued follow-up does not wake repeated waits.
-- `wait_for_agents` returns `already_terminal` right away when a target finished earlier and its result hasn't been read with `agent_result`. Finished targets whose result was read no longer hold a wait open; they appear in `alreadyTerminal`. `all_terminal` lists unread results.
-- `mode: "any"` returns `any_terminal` with the `finished` workers as soon as one active target finishes.
+- `wait_for_agents` returns `user_input` when you send a message while the orchestrator waits, so it answers you first. Set `wakeOnUserInput: false` to keep waiting. A queued follow-up does not wake repeated waits, and messages queued by other extensions never wake them.
+- `wait_for_agents` returns `already_terminal` right away when a target finished earlier and its result hasn't been read with `agent_result`. Finished targets whose result was read (or that you cancelled) no longer hold a wait open; they appear in `alreadyTerminal`. If one is woken again, the wait covers it. `all_terminal` lists unread results.
+- `mode: "any"` returns `any_terminal` with the `finished` workers as soon as one active target finishes, including the last one.
 
 ## 2026.12.17
 

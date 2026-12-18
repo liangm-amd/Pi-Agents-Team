@@ -495,6 +495,20 @@ test("budget warns once on a late fractional crossing, never on restore, hidden 
 	}
 });
 
+test("wait_for_agents hides costs in finished workers when display.cost is false", async t => {
+	const root = mkdtempSync(join(tmpdir(), "pi-team-wait-cost-"));
+	writeProjectConfig(root, buildConfig({}, { enabled: true, display: { cost: false } }));
+	const { handlers, notifications, tools } = createExtensionHarness();
+	const ctx = createSessionContext(root, notifications);
+	await handlers.get("session_start")!({ reason: "startup" }, ctx);
+	const worker = { ...makeWorkerState().activeWorkers.w1!, status: "idle" as const };
+	worker.usage = { ...worker.usage, costUsd: 0.1234 };
+	t.mock.method(TeamManager.prototype, "waitForTerminal", async () => ({ reason: "any_terminal", workers: [worker], finished: [worker], alreadyTerminal: [] }));
+	const result = await tools.find(tool => tool.name === "wait_for_agents")!.execute("w", { workerIds: ["w1"], mode: "any" }, undefined, undefined, ctx);
+	assert.equal(result.details.finished[0].workerId, "w1");
+	assert.doesNotMatch(JSON.stringify(result.details), /costUsd|0\.1234/);
+});
+
 test("enabled task routing previews the winning rule before delegation and rereads the live host", async t => {
 	const root = mkdtempSync(join(tmpdir(), "pi-team-routing-"));
 	writeProjectConfig(root, buildConfig({}, { enabled: true, modelRouting: { enabled: true, rules: { inspect: "worker/chat" } } }));

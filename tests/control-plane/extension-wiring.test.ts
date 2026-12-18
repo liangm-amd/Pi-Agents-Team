@@ -338,6 +338,10 @@ test("wait_for_agents wakes on user input without looping on a still-pending fol
 	const ctx = { cwd: process.cwd(), hasPendingMessages: () => pending };
 	const run = async (params: Record<string, unknown> = {}, context: unknown = ctx) => (await wait("wait", { workerIds: ["w1"], timeoutMs: 10, ...params }, undefined, undefined, context)).details;
 
+	assert.equal((await run()).reason, "timeout", "a message queued without user input (extension) does not wake");
+	input({ type: "input", text: "extension", source: "extension", streamingBehavior: "followUp" });
+	assert.equal((await run()).reason, "timeout", "extension input events do not count");
+	input({ type: "input", text: "before wait", source: "interactive", streamingBehavior: "steer" });
 	const first = await run();
 	assert.equal(first.reason, "user_input");
 	assert.deepEqual(first.userInput, { via: "pending_messages" });
@@ -358,8 +362,13 @@ test("wait_for_agents wakes on user input without looping on a still-pending fol
 	pending = false;
 	assert.equal((await run()).reason, "timeout");
 	pending = true;
+	assert.equal((await run()).reason, "timeout", "after the queue drains, only new user input counts");
+	pending = false;
+	await run();
+	input({ type: "input", text: "queued", source: "interactive", streamingBehavior: "followUp" });
+	pending = true;
 	const text = (await wait("wait", { workerIds: ["w1"] }, undefined, undefined, ctx)).content[0].text;
-	assert.match(text, /Next: answer the user first/, "suppression clears once the queue drains");
+	assert.match(text, /Next: answer the user first/, "user input queued before the wait still wakes it");
 
 	input({ type: "input", text: "between waits", source: "interactive", streamingBehavior: "steer" });
 	assert.equal((await run()).reason, "user_input", "input queued between waits is not suppressed");
@@ -374,6 +383,16 @@ test("wait_for_agents wakes on user input without looping on a still-pending fol
 	assert.equal(captured.mode, "any");
 	await run();
 	assert.equal(captured.mode, "all");
+});
+
+test("agent_cancel marks the cancelled worker's result as read", async t => {
+	const tools: RegisteredTool[] = [];
+	extension({ registerTool(tool: RegisteredTool) { tools.push(tool); }, registerCommand() {}, on() {}, appendEntry() {}, sendMessage() {} } as any);
+	const worker = { ...makeWidgetState().activeWorkers.w1!, status: "aborted" as WorkerRuntimeState["status"] };
+	t.mock.method(TeamManager.prototype, "cancelWorker", async () => ({ worker }));
+	const marked = t.mock.method(TeamManager.prototype, "markResultRead", () => {});
+	await tools.find(tool => tool.name === "agent_cancel")!.execute!("call", { workerId: "w1" });
+	assert.deepEqual(marked.mock.calls.map(call => call.arguments), [["w1"]]);
 });
 
 test("agent_result marks only terminal results as read", async t => {

@@ -522,7 +522,7 @@ Read `details.reason` and follow `Next:`. Workers and cache warming may still in
 |---|---|
 | `relay_raised` | [Handle unseen decisions](#mid-flight-relay-handling). Wait again for resumed work, not for a deferred user decision. |
 | `all_terminal` | Read `agent_result` once per worker listed in `details.unread`. Check failures and pending decisions before synthesizing. Settled does not mean successful or approved. |
-| `any_terminal` | Only with `mode: "any"`. Read the workers in `details.finished`, dispatch dependent work, then wait again for the rest. |
+| `any_terminal` | Only with `mode: "any"`, including when the last active target finishes. Read the workers in `details.finished`, dispatch dependent work, then wait again for the rest. |
 | `already_terminal` | Returned immediately when a target had already finished and its result has not been read with `agent_result`. Read the workers in `details.unread`, then wait again. |
 | `user_input` | The user sent a message while the orchestrator waited (`wakeOnUserInput`, default on). Answer the user first, then wait again. If the message is not visible yet, it is a queued follow-up: end the turn with a short status. |
 | `timeout` | Wait again or inspect status. The default is five minutes; workers are not cancelled. |
@@ -531,7 +531,7 @@ Read `details.reason` and follow `Next:`. Workers and cache warming may still in
 
 Terminal for waiting: `idle`, `completed`, `aborted`, `error`, `exited`. Not terminal: `starting`, `running`, `waiting_followup`.
 
-Targets that were already terminal when the wait started, and whose result was already read, appear in `details.alreadyTerminal` and do not block the wait. Workers restored after a reload or resume count as read.
+Targets that were already terminal when the wait started, and whose result was already read, appear in `details.alreadyTerminal` and do not block the wait. If such a worker is woken during the wait, the wait covers it again. Workers restored after a reload or resume, and workers stopped with `agent_cancel`, count as read. Messages queued by other extensions do not trigger `user_input`.
 
 ```text
 Wait: all agents finished

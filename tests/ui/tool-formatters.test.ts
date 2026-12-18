@@ -357,6 +357,19 @@ test("wait formatter narrows all_terminal reads to unread results and lists read
 	assert.match(none, /Next: all results already read; synthesize or dispatch next work\./);
 });
 
+test("wait formatter never lists non-terminal workers as finished", () => {
+	const running = makeWorker({ status: "running" });
+	const done = makeWorker({ workerId: "w2", profileName: "reviewer", status: "completed" });
+	const any = formatWaitForAgentsResult({ reason: "any_terminal", workers: [running, done], finished: [running, done], alreadyTerminal: ["w1"] });
+	assert.match(any, /Status: 1 agent\(s\) finished \(w2\); 1 other target\(s\) still active/);
+	assert.match(any, /Next: read results for w2,/);
+	assert.doesNotMatch(any, /Already finished/);
+	const timeout = formatWaitForAgentsResult({ reason: "timeout", workers: [running, done], alreadyTerminal: ["w1", "w2"] });
+	assert.match(timeout, /Already finished \(result read\): w2$/m);
+	const all = formatWaitForAgentsResult({ reason: "all_terminal", workers: [running, done] });
+	assert.match(all, /Next: read results for w2\./);
+});
+
 test("wait formatter explains no_workers wrapper outcome", () => {
 	const text = formatWaitForAgentsResult({ reason: "no_workers", workers: [] });
 	assert.equal(text, "Wait: no agents\nStatus: no agents tracked\nNext: delegate a task first.");

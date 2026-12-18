@@ -333,11 +333,13 @@ export function formatWaitForAgentsResult(result: WaitForAgentsFormatInput): str
 		].join("\n");
 	}
 
+	// Only list workers as finished while the snapshot shows them terminal.
+	const terminalIds = new Set(result.workers.filter(worker => isTerminalWorkerStatus(worker.status)).map(worker => worker.workerId));
 	const lines: string[] = [`${TOOL_SECTION_LABELS.wait}: ${formatWaitReason(result.reason)}`];
 	if (result.reason === "all_terminal" && result.workers.some(worker => worker.pendingRelayQuestions.length)) {
 		return `Wait: agents settled with pending decisions\nNext: resolve outstanding decisions before treating work as finished. Do not re-prompt a deferred user.\n${formatWorkers(result.workers)}`;
 	} else if (result.reason === "all_terminal") {
-		const unread = result.unread ?? result.workers.map(worker => worker.workerId);
+		const unread = (result.unread ?? [...terminalIds]).filter(id => terminalIds.has(id));
 		lines.push(
 			`${TOOL_SECTION_LABELS.status}: ${result.workers.length} agent(s) finished or stopped`,
 			unread.length
@@ -345,7 +347,7 @@ export function formatWaitForAgentsResult(result: WaitForAgentsFormatInput): str
 				: `${TOOL_SECTION_LABELS.nextAction}: all results already read; synthesize or dispatch next work.`,
 		);
 	} else if (result.reason === "any_terminal") {
-		const finished = result.finished ?? [];
+		const finished = (result.finished ?? []).filter(worker => terminalIds.has(worker.workerId));
 		const others = result.workers.filter(worker => !finished.some(done => done.workerId === worker.workerId)
 			&& !isTerminalWorkerStatus(worker.status));
 		lines.push(
@@ -379,7 +381,8 @@ export function formatWaitForAgentsResult(result: WaitForAgentsFormatInput): str
 			`${TOOL_SECTION_LABELS.nextAction}: inspect status or cancel unwanted agents.`,
 		);
 	}
-	if (result.alreadyTerminal?.length) lines.push(`Already finished (result read): ${formatWorkerIdList(result.alreadyTerminal)}`);
+	const alreadyTerminal = (result.alreadyTerminal ?? []).filter(id => terminalIds.has(id));
+	if (alreadyTerminal.length) lines.push(`Already finished (result read): ${formatWorkerIdList(alreadyTerminal)}`);
 	appendWaitWorkers(lines, result.workers);
 	return lines.join("\n");
 }

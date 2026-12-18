@@ -152,3 +152,91 @@ test("checkUserInput is polled while waiting and stops after the wait finishes",
 	await new Promise(resolve => setTimeout(resolve, 50));
 	assert.equal(calls, after);
 });
+
+async function wake(team: TeamManager, transports: MockWorkerTransport[], index: number, id: string) {
+	await team.messageWorker(id, "one more thing");
+	assert.equal(team.getWorkerStatus(id)?.status, "running");
+	return async () => {
+		transports[index]!.writeEvent({ type: "agent_settled" });
+		await waitForMicrotasks();
+		await waitForMicrotasks();
+	};
+}
+
+test("a read target woken during the wait holds all_terminal open and leaves alreadyTerminal", async t => {
+	const { team, ids, settle, transports } = await setup(2);
+	t.after(() => team.dispose());
+	await settle(0);
+	team.markResultRead(ids[0]!);
+	const pending = team.waitForTerminal(ids, { timeoutMs: 1000 });
+	const settleAgain = await wake(team, transports, 0, ids[0]!);
+	await settle(1);
+	let done = false;
+	void pending.then(() => { done = true; });
+	await new Promise(resolve => setTimeout(resolve, 30));
+	assert.equal(done, false, "a running target must keep the wait open");
+	await settleAgain();
+	const result = await pending;
+	assert.equal(result.reason, "all_terminal");
+	assert.ok(result.workers.every(worker => worker.status === "idle"));
+	assert.equal(result.alreadyTerminal, undefined);
+	assert.deepEqual(result.unread, ids);
+});
+
+test("a woken read target is not reported as alreadyTerminal while running", async t => {
+	const { team, ids, settle, transports } = await setup(2);
+	t.after(() => team.dispose());
+	await settle(0);
+	team.markResultRead(ids[0]!);
+	const pending = team.waitForTerminal(ids, { timeoutMs: 50 });
+	await wake(team, transports, 0, ids[0]!);
+	const result = await pending;
+	assert.equal(result.reason, "timeout");
+	assert.equal(result.alreadyTerminal, undefined);
+});
+
+test("mode any counts a read target that is woken and finishes again", async t => {
+	const { team, ids, settle, transports } = await setup(2);
+	t.after(() => team.dispose());
+	await settle(0);
+	team.markResultRead(ids[0]!);
+	const pending = team.waitForTerminal(ids, { timeoutMs: 1000, mode: "any" });
+	const settleAgain = await wake(team, transports, 0, ids[0]!);
+	await settleAgain();
+	const result = await pending;
+	assert.equal(result.reason, "any_terminal");
+	assert.deepEqual(result.finished?.map(worker => worker.workerId), [ids[0]]);
+	assert.equal(result.alreadyTerminal, undefined);
+});
+
+test("mode any returns any_terminal when the last active target finishes", async t => {
+	const { team, ids, settle } = await setup(2);
+	t.after(() => team.dispose());
+	await settle(0);
+	team.markResultRead(ids[0]!);
+	const pending = team.waitForTerminal(ids, { timeoutMs: 1000, mode: "any" });
+	await settle(1);
+	const result = await pending;
+	assert.equal(result.reason, "any_terminal");
+	assert.deepEqual(result.finished?.map(worker => worker.workerId), [ids[1]]);
+	assert.deepEqual(result.alreadyTerminal, [ids[0]]);
+});
+
+for (const end of ["abort", "timeout"] as const) {
+	test(`user input polling stops after ${end}`, async t => {
+		const { team, ids } = await setup(1);
+		t.after(() => team.dispose());
+		const controller = new AbortController();
+		let calls = 0;
+		const pending = team.waitForTerminal(ids, {
+			timeoutMs: end === "timeout" ? 40 : 5000, signal: controller.signal, userInputPollMs: 5,
+			checkUserInput: () => { calls += 1; return undefined; },
+		});
+		if (end === "abort") setTimeout(() => controller.abort(), 40);
+		assert.equal((await pending).reason, end === "abort" ? "aborted" : "timeout");
+		assert.ok(calls > 1, "polling ran while waiting");
+		const after = calls;
+		await new Promise(resolve => setTimeout(resolve, 50));
+		assert.equal(calls, after);
+	});
+}

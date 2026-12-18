@@ -961,7 +961,6 @@ export class TeamManager {
 	): Promise<AgentMessageResult> {
 		const worker = this.requireReachableWorker(workerId);
 		const previousStatus = worker.status;
-		this.resultsRead.delete(workerId);
 		if (relayId !== undefined) {
 			const relay = this.requireAvailableRelay(worker, relayId);
 			if (!message.trim()) throw new Error("A relay reply requires an explicit answer.");
@@ -1405,18 +1404,25 @@ export class TeamManager {
 		// first subscription isn't missed. Standalone callers watch for changes.
 		const baseline = new Set(pendingDecisions(initial).map(q => q.relayId));
 		const initiallyTerminal = new Set(initial.filter(w => isTerminalWorkerStatus(w.status)).map(w => w.workerId));
-		// Read results don't block; the wait covers targets that were active at call time.
-		const alreadyTerminal = [...initiallyTerminal].filter(id => this.resultsRead.has(id));
-		const pendingTargets = resolved.filter(id => !initiallyTerminal.has(id));
+		// Read results don't block. A read target that is woken during the wait
+		// (seen non-terminal, which also clears its read mark) is live work again.
+		const readAtStart = new Set([...initiallyTerminal].filter(id => this.resultsRead.has(id)));
+		const seenActive = new Set<string>();
+		const woken = (id: string) => readAtStart.has(id) && (seenActive.has(id) || !this.resultsRead.has(id));
 		const unreadOf = (workers: WorkerRuntimeState[]) =>
 			workers.filter(w => isTerminalWorkerStatus(w.status) && !this.resultsRead.has(w.workerId)).map(w => w.workerId);
-		const withContext = (result: WaitForTerminalResult): WaitForTerminalResult =>
-			alreadyTerminal.length ? { ...result, alreadyTerminal } : result;
+		const withContext = (result: WaitForTerminalResult): WaitForTerminalResult => {
+			const alreadyTerminal = result.workers
+				.filter(w => readAtStart.has(w.workerId) && isTerminalWorkerStatus(w.status) && !woken(w.workerId))
+				.map(w => w.workerId);
+			return alreadyTerminal.length ? { ...result, alreadyTerminal } : result;
+		};
 		const outcome = (workers: WorkerRuntimeState[], atStart = false): WaitForTerminalResult | undefined => {
 			if (workers.length !== resolved.length) {
 				const missing = resolved.filter(id => !workers.some(w => w.workerId === id));
 				throw new Error(`Unknown or removed wait target: ${missing.join(", ")}. Check agent_status before waiting again.`);
 			}
+			for (const worker of workers) if (!isTerminalWorkerStatus(worker.status)) seenActive.add(worker.workerId);
 			if (options.signal?.aborted) return withContext({ reason: "aborted", workers });
 			if (wakeOnRelay) {
 				const newRelays = options.inbox?.unseen(workers) ?? pendingDecisions(workers).filter(q => !q.awaitingUser && !baseline.has(q.relayId));
@@ -1425,15 +1431,14 @@ export class TeamManager {
 					return withContext({ reason: "relay_raised", workers, newRelays });
 				}
 			}
-			const settled = (id: string) => isTerminalWorkerStatus(workers.find(w => w.workerId === id)!.status);
-			if (pendingTargets.every(settled)) return withContext({ reason: "all_terminal", workers, unread: unreadOf(workers) });
+			if (options.mode === "any") {
+				const finished = workers.filter(w => isTerminalWorkerStatus(w.status) && (!initiallyTerminal.has(w.workerId) || woken(w.workerId)));
+				if (finished.length) return withContext({ reason: "any_terminal", workers, finished });
+			}
+			if (workers.every(w => isTerminalWorkerStatus(w.status))) return withContext({ reason: "all_terminal", workers, unread: unreadOf(workers) });
 			if (atStart) {
 				const unread = unreadOf(workers);
 				if (unread.length) return withContext({ reason: "already_terminal", workers, unread });
-			}
-			if (options.mode === "any") {
-				const finished = workers.filter(w => !initiallyTerminal.has(w.workerId) && isTerminalWorkerStatus(w.status));
-				if (finished.length) return withContext({ reason: "any_terminal", workers, finished });
 			}
 		};
 		const userInput = (workers: WorkerRuntimeState[]): WaitForTerminalResult | undefined => {
